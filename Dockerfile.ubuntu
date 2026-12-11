@@ -1,0 +1,256 @@
+# syntax=docker/dockerfile:1.27.0@sha256:bde3983e9c939224420ddaf6b784cc30e09b035a4dea01f581230c50809f372e
+# check=error=true
+
+ARG BASE_IMAGE=ubuntu:26.04
+
+FROM ${BASE_IMAGE} AS build
+ARG DEBIAN_FRONTEND=noninteractive
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+# The base image's packages are recorded before anything is installed, so that
+# runtime-deps can leave them out. Every image that installs runtime-deps is
+# built on the same base. GDCM finds OpenJPEG only through pkg-config, and no
+# -dev package below pulls in pkgconf.
+RUN dpkg-query -W -f '${Package}\n' | LC_ALL=C sort -u > /tmp/base-packages; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      build-essential \
+      ca-certificates \
+      cmake \
+      git \
+      libexpat1-dev \
+      libopenjp2-7-dev \
+      libssl-dev \
+      libxml2-dev \
+      ninja-build \
+      pkgconf \
+      uuid-dev \
+      zlib1g-dev; \
+    rm -rf /var/lib/apt/lists/*
+
+# GDCM publishes its releases as git tags, without tarballs that carry
+# checksums or signatures, and the tags are not signed, so the release tag is
+# cloned and must point to the commit pinned in package.yml. The test data
+# submodule is not needed.
+ARG VERSION
+ARG SOURCE_COMMIT
+RUN printf '%s\n' "${VERSION}" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+' \
+      || { echo "unexpected VERSION: ${VERSION}" >&2; exit 1; }; \
+    printf '%s\n' "${SOURCE_COMMIT}" | grep -Eqx '[0-9a-f]{40}' \
+      || { echo "SOURCE_COMMIT must be a full commit id" >&2; exit 1; }; \
+    git -c advice.detachedHead=false clone --quiet --depth 1 --branch "v${VERSION}" \
+      https://github.com/malaterre/GDCM.git /src/gdcm; \
+    test "$(git -C /src/gdcm rev-parse HEAD)" = "${SOURCE_COMMIT}" \
+      || { echo "tag v${VERSION} is not commit ${SOURCE_COMMIT}" >&2; exit 1; }
+WORKDIR /src/gdcm
+ARG JOBS
+# Every third-party library is named. zlib, expat, OpenJPEG, OpenSSL, libuuid
+# and libxml2 come from the distro. CharLS (JPEG-LS) and socket++ (gdcmscu)
+# are compiled from GDCM's copies, as Alpine 3.24 ships neither and both images
+# should behave the same, and so is GDCM's IJG JPEG library, which carries
+# the lossless and 12 and 16-bit changes that DICOM needs. json-c (only used
+# by a library class), Poppler (gdcmpdf), Papyrus 3 (gdcmpap3
+# --decomp-pap3), PVRG, Kakadu, VTK and the language bindings are left out.
+# GDCM's CMake records its choices in gdcmConfigure.h, which is checked after
+# configuring; GDCM_HAVE_CMS_RECIPIENT_PASSWORD is the OpenSSL feature test
+# that gdcmanon needs for encryption with a password. The RUNPATH keeps the
+# tools on the libraries built here: on arm64 the loader searches
+# /usr/lib/aarch64-linux-gnu before /usr/local/lib.
+RUN set -- \
+      -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_INSTALL_PREFIX=/usr/local \
+      -DCMAKE_INSTALL_RPATH=/usr/local/lib \
+      -DGDCM_BUILD_SHARED_LIBS=ON \
+      -DGDCM_BUILD_APPLICATIONS=ON \
+      -DGDCM_BUILD_TESTING=OFF \
+      -DGDCM_BUILD_EXAMPLES=OFF \
+      -DGDCM_DOCUMENTATION=OFF \
+      -DGDCM_USE_SYSTEM_ZLIB=ON \
+      -DGDCM_USE_SYSTEM_EXPAT=ON \
+      -DGDCM_USE_SYSTEM_OPENJPEG=ON \
+      -DGDCM_USE_SYSTEM_OPENSSL=ON \
+      -DGDCM_USE_SYSTEM_UUID=ON \
+      -DGDCM_USE_SYSTEM_LIBXML2=ON \
+      -DGDCM_USE_JPEGLS=ON \
+      -DGDCM_USE_SYSTEM_CHARLS=OFF \
+      -DGDCM_USE_SYSTEM_SOCKETXX=OFF \
+      -DGDCM_USE_SYSTEM_LJPEG=OFF \
+      -DGDCM_USE_JPEGTURBO=OFF \
+      -DGDCM_USE_SYSTEM_JSON=OFF \
+      -DGDCM_USE_SYSTEM_POPPLER=OFF \
+      -DGDCM_USE_SYSTEM_PAPYRUS3=OFF \
+      -DGDCM_USE_PVRG=OFF \
+      -DGDCM_USE_KAKADU=OFF \
+      -DGDCM_USE_VTK=OFF \
+      -DGDCM_WRAP_PYTHON=OFF \
+      -DGDCM_WRAP_JAVA=OFF \
+      -DGDCM_WRAP_CSHARP=OFF; \
+    echo "$*" > /tmp/cmake-options; \
+    cmake -S . -B build "$@" | tee /tmp/cmake.log; \
+    for define in \
+      GDCM_BUILD_SHARED_LIBS \
+      GDCM_USE_SYSTEM_ZLIB \
+      GDCM_USE_SYSTEM_EXPAT \
+      GDCM_USE_SYSTEM_OPENJPEG \
+      GDCM_USE_SYSTEM_OPENSSL \
+      GDCM_USE_SYSTEM_UUID \
+      GDCM_USE_SYSTEM_LIBXML2 \
+      GDCM_USE_JPEGLS \
+      GDCM_HAVE_CMS_RECIPIENT_PASSWORD; do \
+      grep -Fqx "#define $define" build/Source/Common/gdcmConfigure.h \
+        || { echo "gdcmConfigure.h does not define $define" >&2; exit 1; }; \
+    done; \
+    cmake --build build -j"${JOBS:-$(nproc)}"; \
+    DESTDIR=/out cmake --install build --strip
+
+# The headers and the CMake package files are for building against GDCM and
+# are left out; with shared libraries no static ones are installed. The XML
+# tables in share/gdcm-<major.minor>/XML stay: gdcmanon, gdcminfo,
+# gdcmgendir and gdcmtar load Part3.xml from there. The checks below make
+# sure that every tool and library has the RUNPATH, that the third-party
+# libraries named above are the ones linked, and that every tool runs.
+RUN out=/out/usr/local; \
+    api="${VERSION%.*}"; \
+    rm -rf "$out/include" "$out/lib/gdcm-${api}"; \
+    test -z "$(find "$out" -name '*.a' -print -quit)" || { echo "static libraries were installed" >&2; exit 1; }; \
+    test -s "$out/share/gdcm-${api}/XML/Part3.xml" || { echo "missing: /usr/local/share/gdcm-${api}/XML/Part3.xml" >&2; exit 1; }; \
+    for f in "$out"/bin/*; do echo "${f##*/}"; done | LC_ALL=C sort > /tmp/tools; \
+    printf '%s\n' gdcmanon gdcmclean gdcmconv gdcmdiff gdcmdump gdcmgendir gdcmimg gdcminfo \
+      gdcmpap3 gdcmraw gdcmscanner gdcmscu gdcmtar gdcmxml > /tmp/tools.expected; \
+    diff /tmp/tools.expected /tmp/tools >&2 || { echo "unexpected set of tools in /usr/local/bin" >&2; exit 1; }; \
+    for f in "$out"/bin/* "$out"/lib/lib*.so.*; do \
+      if [ -L "$f" ]; then continue; fi; \
+      readelf -d "$f" > /tmp/dynamic; \
+      grep -Eq 'Library (rpath|runpath): \[/usr/local/lib\]' /tmp/dynamic \
+        || { cat /tmp/dynamic >&2; echo "$f has no RUNPATH /usr/local/lib" >&2; exit 1; }; \
+    done; \
+    for check in \
+      lib/libgdcmCommon.so:libcrypto \
+      lib/libgdcmDSED.so:libz \
+      lib/libgdcmIOD.so:libexpat \
+      lib/libgdcmMSFF.so:libopenjp2 \
+      lib/libgdcmMSFF.so:libuuid \
+      lib/libgdcmMSFF.so:libgdcmcharls \
+      lib/libgdcmMSFF.so:libgdcmjpeg16 \
+      lib/libgdcmMEXD.so:libsocketxx \
+      bin/gdcmxml:libxml2; do \
+      readelf -d "$out/${check%%:*}" > /tmp/dynamic; \
+      grep -Eq "\(NEEDED\) .*\[${check#*:}\.so\." /tmp/dynamic \
+        || { cat /tmp/dynamic >&2; echo "${check%%:*} does not link ${check#*:}" >&2; exit 1; }; \
+    done; \
+    for tool in gdcmanon gdcmclean gdcmconv gdcmdump gdcmgendir gdcmimg gdcminfo gdcmpap3 gdcmraw gdcmscanner gdcmscu gdcmtar; do \
+      LD_LIBRARY_PATH="$out/lib" "$out/bin/$tool" --version > "/tmp/$tool-version"; \
+      case "$(sed -n 1p "/tmp/$tool-version")" in \
+        "$tool: gdcm ${VERSION} "*) ;; \
+        *) cat "/tmp/$tool-version" >&2; echo "$tool is not version ${VERSION}" >&2; exit 1 ;; \
+      esac; \
+    done; \
+    LD_LIBRARY_PATH="$out/lib" "$out/bin/gdcmxml" --version unused.dcm > /tmp/gdcmxml-version; \
+    case "$(sed -n 1p /tmp/gdcmxml-version)" in \
+      "gdcmxml: gdcm ${VERSION} "*) ;; \
+      *) cat /tmp/gdcmxml-version >&2; echo "gdcmxml is not version ${VERSION}" >&2; exit 1 ;; \
+    esac
+
+ARG BASE_IMAGE
+# Copyright.txt is GDCM's license. The license files of CharLS, socket++ and
+# the IJG library come from the source tree, with COPYRIGHT.dcmtk, the OFFIS
+# notice of the DCMTK changes to the IJG library that GDCM took over.
+# NOTICES collects the notices of the code from other projects that is
+# compiled into GDCM's own sources; the build stops if one of them is gone.
+# licenses/ in this repository adds the Apache License 2.0, which the
+# NumFOCUS headers of the network code point to, and VTK's license, which
+# the notice in gdcmGlobal.h points to; the source tree has neither.
+# runtime-deps lists the packages that own the libraries the tools load,
+# minus the base image's packages, plus the packages in runtime-deps.ubuntu.
+RUN --mount=type=bind,source=runtime-deps.ubuntu,target=/tmp/runtime-deps.extra \
+    --mount=type=bind,source=licenses,target=/tmp/licenses.extra \
+    export LC_ALL=C; \
+    meta=/out/usr/local/share/randomcontainers/gdcm; \
+    mkdir -p "$meta/licenses"; \
+    cp Copyright.txt README.Copyright.txt "$meta/licenses/"; \
+    cp Utilities/gdcmcharls/License.txt "$meta/licenses/LICENSE.charls"; \
+    cp Utilities/socketxx/COPYING "$meta/licenses/COPYING.socketxx"; \
+    cp Utilities/gdcmjpeg/README "$meta/licenses/README.ijg"; \
+    cp Utilities/gdcmjpeg/COPYRIGHT.dcmtk "$meta/licenses/COPYRIGHT.dcmtk"; \
+    cp -R /tmp/licenses.extra/. "$meta/licenses/"; \
+    for check in \
+      'Copyright.txt:Mathieu Malaterre' \
+      'LICENSE.charls:Jan de Vaan' \
+      'COPYING.socketxx:Gnanasekaran Swaminathan' \
+      'README.ijg:Independent JPEG Group' \
+      'COPYRIGHT.dcmtk:Kuratorium OFFIS e.V.' \
+      'Apache-2.0:Apache License' \
+      'LICENSE.vtk:Ken Martin, Will Schroeder, Bill Lorensen'; do \
+      grep -Fq "${check#*:}" "$meta/licenses/${check%%:*}" \
+        || { echo "${check%%:*} no longer has: ${check#*:}" >&2; exit 1; }; \
+    done; \
+    notice() { \
+      awk -v pat="$2" '/\/\*/ { c = 1; b = "" } c { b = b $0 "\n" } \
+        c && /\*\// { c = 0; if (index(b, pat)) { printf "%s", b; found = 1; exit } } \
+        END { exit !found }' "$1" > /tmp/notice \
+        || { echo "$1 no longer has a notice with: $2" >&2; exit 1; }; \
+      printf '%s:\n\n' "$1"; cat /tmp/notice; echo; \
+    }; \
+    { \
+      echo 'Notices of code from other projects in the GDCM sources that are compiled'; \
+      echo 'into these images, each after the file it was taken from.'; \
+      echo; \
+      echo 'The NumFOCUS header (Apache-2.0) is the same in the files of'; \
+      echo 'Source/MessageExchangeDefinition and in gdcmStreamImageReader. puff.c and'; \
+      echo 'zipstreamimpl.hpp carry the same notices as puff.h and zipstreamimpl.h, and'; \
+      echo 'the jdatadst code in gdcmJPEGBITSCodec.hxx the same IJG notice as its'; \
+      echo 'jdatasrc code.'; \
+      echo; \
+      notice Source/MediaStorageAndFileFormat/gdcmStreamImageReader.cxx 'Copyright NumFOCUS'; \
+      notice Source/DataDictionary/gdcmGlobal.h 'Ken Martin'; \
+      notice Source/MediaStorageAndFileFormat/gdcmIconImageGenerator.cxx 'Permission is hereby granted'; \
+      notice Source/MediaStorageAndFileFormat/gdcmJPEGBITSCodec.hxx 'Thomas G. Lane'; \
+      notice Source/Common/gdcmBase64.cxx 'Nyffenegger'; \
+      notice Source/Common/zipstreamimpl.h 'Jonathan de Halleux'; \
+      notice Applications/Cxx/puff.h 'Mark Adler'; \
+      notice Applications/Cxx/gdcmdiff.cxx 'Andy Buckle'; \
+    } > "$meta/licenses/NOTICES"; \
+    for f in "$meta"/licenses/*; do test -s "$f"; done; \
+    echo "${VERSION}" > "$meta/version"; \
+    printf '%s\n' \
+      "https://github.com/malaterre/GDCM.git@${SOURCE_COMMIT}" \
+      "https://github.com/malaterre/GDCM/tree/${SOURCE_COMMIT}" \
+      > "$meta/source"; \
+    { \
+      echo "base: ${BASE_IMAGE}"; \
+      echo "compiler: $(c++ --version | sed -n 1p)"; \
+      echo "commit: ${SOURCE_COMMIT}"; \
+      echo "cmake: $(cat /tmp/cmake-options)"; \
+      grep -E '^#define GDCM_(BUILD|USE|HAVE)_' build/Source/Common/gdcmConfigure.h; \
+      cat /tmp/gdcminfo-version; \
+    } > "$meta/buildinfo"; \
+    find /out/usr/local -type f \( -perm -u+x -o -name '*.so*' \) -print0 \
+      | xargs -0 env LD_LIBRARY_PATH=/out/usr/local/lib ldd > /tmp/ldd 2>&1 || true; \
+    if grep 'not found' /tmp/ldd; then exit 1; fi; \
+    awk '$2 == "=>" && $3 ~ /^\// && $3 !~ /^\/out\// { print $3 }' /tmp/ldd | sort -u > /tmp/libs; \
+    test -s /tmp/libs; \
+    while read -r lib; do \
+      real="$(readlink -f "$lib")"; \
+      dpkg-query --search "*${real#/usr}"; \
+    done < /tmp/libs | cut -d: -f1 | sort -u | comm -23 - /tmp/base-packages > /tmp/elf-deps; \
+    sort -u /tmp/elf-deps /tmp/runtime-deps.extra > "$meta/runtime-deps"; \
+    if grep -E '^libgdcm' "$meta/runtime-deps"; then \
+      echo "runtime-deps must not pull in the distro's GDCM libraries" >&2; exit 1; \
+    fi
+
+FROM ${BASE_IMAGE} AS slim
+ARG DEBIAN_FRONTEND=noninteractive
+COPY --link --from=build /out/usr/local/ /usr/local/
+# The tools and libraries find each other in /usr/local/lib through their
+# RUNPATH, and other programs through the cache that ldconfig writes.
+RUN set -eu; \
+    apt-get update; \
+    xargs apt-get install -y --no-install-recommends ca-certificates tini tzdata < /usr/local/share/randomcontainers/gdcm/runtime-deps; \
+    rm -rf /var/lib/apt/lists/*; \
+    ldconfig; \
+    install -d -m 1777 /work /cache
+ENV LANG=C.UTF-8 XDG_CACHE_HOME=/cache
+WORKDIR /work
+USER 1000:1000
+ENTRYPOINT ["tini", "--", "gdcmconv"]
+CMD ["--help"]
