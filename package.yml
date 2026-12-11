@@ -1,0 +1,172 @@
+name: gdcm
+title: GDCM
+summary: Grassroots DICOM command-line tools that convert, compress, dump, anonymize and send DICOM files, with JPEG 2000 and JPEG-LS support.
+homepage: https://sourceforge.net/projects/gdcm/
+# GDCM (BSD-3-Clause) and the code compiled into it under other terms: the
+# NumFOCUS headers of the network code (Apache-2.0), the VTK-derived
+# gdcmGlobal.h (BSD-3-Clause), the IJG JPEG library (IJG) with the OFFIS
+# notice of the DCMTK changes to it (OFFIS), the median cut code in
+# gdcmIconImageGenerator.cxx (MIT), Rene Nyffenegger's Base64 code, the
+# zipstream classes and Mark Adler's puff (Zlib), and socket++
+# (LicenseRef-socketxx, a permissive notice of its own). CharLS is
+# BSD-3-Clause.
+license: BSD-3-Clause AND Apache-2.0 AND IJG AND OFFIS AND Zlib AND MIT AND LicenseRef-socketxx
+upstream:
+  source: github-tag
+  repository: malaterre/GDCM
+  tag-pattern: '^v(\d+\.\d+\.\d+)$'
+  version-template: '{1}'
+  versioning: semver
+  version: 3.2.11
+  # GDCM publishes its releases as git tags, without tarballs that carry
+  # checksums or signatures, and the tags are not signed, so the build clones
+  # the tag and checks that it is this commit.
+  git:
+    url: https://github.com/malaterre/GDCM.git
+    tag: 'v{version}'
+    commit: a91d1f64a554dea1ef5d076fec664c6d6c9fb52d
+image:
+  entrypoint: [gdcmconv]
+  cmd: [--help]
+test:
+  - |
+    fail() { echo "$*" >&2; exit 1; }
+    for tool in gdcmanon gdcmclean gdcmconv gdcmdump gdcmgendir gdcmimg gdcminfo gdcmpap3 gdcmraw gdcmscanner gdcmscu gdcmtar; do
+      "$tool" --version > "$tool-version.txt"
+      first=$(head -n 1 "$tool-version.txt")
+      case "$first" in
+        "$tool: gdcm $VERSION "*) ;;
+        *) fail "unexpected first line of $tool --version: $first" ;;
+      esac
+    done
+    # gdcmxml reads its file names before it looks at --version.
+    gdcmxml --version unused.dcm > gdcmxml-version.txt
+    case "$(head -n 1 gdcmxml-version.txt)" in
+      "gdcmxml: gdcm $VERSION "*) ;;
+      *) cat gdcmxml-version.txt >&2; fail 'unexpected output of gdcmxml --version' ;;
+    esac
+    # gdcmdiff has no --version.
+    command -v gdcmdiff > /dev/null || fail 'gdcmdiff is missing'
+    # gdcmanon, gdcmgendir, gdcminfo and gdcmtar read the module tables in Part3.xml.
+    test -s "/usr/local/share/gdcm-${VERSION%.*}/XML/Part3.xml" || fail "missing: /usr/local/share/gdcm-${VERSION%.*}/XML/Part3.xml"
+  - |
+    fail() { echo "$*" >&2; exit 1; }
+    # A 16x16 8-bit image whose rows are shifted runs of letters, and a 16x16
+    # 16-bit image made of the same bytes twice.
+    s=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz
+    : > pix.raw
+    r=0
+    while [ "$r" -lt 16 ]; do
+      printf '%s' "$s" | cut -c "$((r + 1))-$((r + 16))" | tr -d '\n' >> pix.raw
+      r=$((r + 1))
+    done
+    size=$(wc -c < pix.raw | tr -d ' ')
+    test "$size" -eq 256 || fail "pix.raw has $size bytes, expected 256"
+    cat pix.raw pix.raw > pix16.raw
+    # gdcmimg reads a file ending in .raw as samples without a header.
+    gdcmimg --size 16,16 pix.raw img.dcm
+    gdcmimg --depth 16 --size 16,16 pix16.raw img16.dcm
+    for f in img img16; do
+      case $f in img) raw=pix.raw ;; *) raw=pix16.raw ;; esac
+      gdcminfo "$f.dcm" > "$f.info"
+      for line in \
+        'MediaStorage is 1.2.840.10008.5.1.4.1.1.7 [Secondary Capture Image Storage]' \
+        'TransferSyntax is 1.2.840.10008.1.2.1 [Explicit VR Little Endian]'; do
+        grep -Fqx "$line" "$f.info" || { cat "$f.info" >&2; fail "gdcminfo $f.dcm lacks: $line"; }
+      done
+      gdcmraw -P -i "$f.dcm" -o "$f.out"
+      cmp "$f.out" "$raw" || fail "the pixels of $f.dcm differ from $raw"
+      gdcminfo --md5sum "$f.dcm" > "$f.md5"
+      expected="md5sum: $(md5sum "$raw" | cut -d ' ' -f 1)"
+      grep -Fqx "$expected" "$f.md5" || { cat "$f.md5" >&2; fail "gdcminfo --md5sum $f.dcm does not print: $expected"; }
+    done
+  - |
+    fail() { echo "$*" >&2; exit 1; }
+    check() {
+      gdcminfo "$1" > "$1.info"
+      grep -Fqx "TransferSyntax is $2" "$1.info" || { grep -F TransferSyntax "$1.info" >&2; fail "$1 is not in transfer syntax $2"; }
+      gdcmraw -P -i "$1" -o "$1.out"
+      cmp "$1.out" "$3" || fail "the decoded pixels of $1 differ from $3"
+    }
+    for f in img img16; do
+      case $f in img) raw=pix.raw ;; *) raw=pix16.raw ;; esac
+      gdcmconv --j2k "$f.dcm" "$f-j2k.dcm"
+      check "$f-j2k.dcm" '1.2.840.10008.1.2.4.90 [JPEG 2000 Image Compression (Lossless Only)]' "$raw"
+      gdcmconv --jpegls "$f.dcm" "$f-jls.dcm"
+      check "$f-jls.dcm" '1.2.840.10008.1.2.4.80 [JPEG-LS Lossless Image Compression]' "$raw"
+      gdcmconv --jpeg "$f.dcm" "$f-jpeg.dcm"
+      check "$f-jpeg.dcm" '1.2.840.10008.1.2.4.70 [JPEG Lossless, Non-Hierarchical, First-Order Prediction (Process 14 [Selection Value 1]): Default Transfer Syntax for Lossless JPEG Image Compression]' "$raw"
+      gdcmconv --rle "$f.dcm" "$f-rle.dcm"
+      check "$f-rle.dcm" '1.2.840.10008.1.2.5 [RLE Lossless]' "$raw"
+      # Decompressed files must store the original samples again.
+      gdcmconv --raw "$f-j2k.dcm" "$f-j2k-raw.dcm"
+      check "$f-j2k-raw.dcm" '1.2.840.10008.1.2.1 [Explicit VR Little Endian]' "$raw"
+      gdcmraw -i "$f-j2k-raw.dcm" -o "$f-j2k-raw.value"
+      cmp "$f-j2k-raw.value" "$raw" || fail "the Pixel Data value of $f-j2k-raw.dcm differs from $raw"
+      gdcmconv --raw --implicit "$f-jls.dcm" "$f-jls-raw.dcm"
+      check "$f-jls-raw.dcm" '1.2.840.10008.1.2 [Implicit VR Little Endian: Default Transfer Syntax for DICOM]' "$raw"
+    done
+  - |
+    fail() { echo "$*" >&2; exit 1; }
+    gdcmanon --dumb --replace 10,10=Doe^John img.dcm named.dcm
+    gdcmdump named.dcm > named.dump
+    grep -Fq '(0010,0010) PN [Doe^John] ' named.dump || { cat named.dump >&2; fail 'gdcmanon --replace did not set PatientName'; }
+    gdcmdiff img.dcm named.dcm > diff.txt
+    grep -Fqx "(0010,0010) PN [only file 2] [Doe^John] # Patient's Name" diff.txt || { cat diff.txt >&2; fail 'gdcmdiff does not report the new PatientName'; }
+    gdcmanon --dumb --remove 10,10 named.dcm removed.dcm
+    gdcmdump removed.dcm > removed.dump
+    if grep -F '(0010,0010)' removed.dump; then fail 'gdcmanon --remove kept PatientName'; fi
+    rm -rf scan
+    mkdir scan
+    cp img.dcm named.dcm scan/
+    gdcmscanner -d scan -t 10,10 -p > scan.txt
+    test "$(grep -Fxc '(0010,0010) -> [Doe^John]' scan.txt)" -eq 1 || { cat scan.txt >&2; fail 'gdcmscanner did not find PatientName in exactly one file'; }
+    # De-identification encrypts the original values with the password,
+    # re-identification restores them.
+    uid() { sed -n 's/^(0008,0018) UI \[\([0-9.]*\).*/\1/p' "$1"; }
+    gdcmanon -e -p secret named.dcm anon.dcm
+    gdcmdump anon.dcm > anon.dump
+    if grep -F 'Doe^John' anon.dump; then fail 'PatientName is still readable after gdcmanon -e'; fi
+    for line in '(0012,0062) CS [YES ]' '(0012,0063) LO [BASIC APPLICATION LEVEL CONFIDENTIALITY PROFILE ]' '(0400,0500) SQ '; do
+      grep -Fq "$line" anon.dump || { cat anon.dump >&2; fail "gdcmanon -e did not write: $line"; }
+    done
+    named=$(uid named.dump)
+    test -n "$named" || { cat named.dump >&2; fail 'no SOPInstanceUID in named.dcm'; }
+    test "$(uid anon.dump)" != "$named" || fail 'gdcmanon -e kept the SOPInstanceUID'
+    gdcmanon -d -p secret anon.dcm back.dcm
+    gdcmdump back.dcm > back.dump
+    grep -Fq '(0010,0010) PN [Doe^John] ' back.dump || { cat back.dump >&2; fail 'gdcmanon -d did not restore PatientName'; }
+    test "$(uid back.dump)" = "$named" || fail 'gdcmanon -d did not restore the SOPInstanceUID'
+    for tag in '(0012,0062)' '(0012,0063)' '(0400,0500)'; do
+      if grep -F "$tag" back.dump; then fail "gdcmanon -d kept $tag"; fi
+    done
+    gdcmraw -P -i back.dcm -o back.out
+    cmp back.out pix.raw || fail 'the pixels of back.dcm differ from pix.raw'
+    if gdcmanon -d -p wrong anon.dcm wrong.dcm > wrong.log 2>&1; then fail 'gdcmanon -d accepted a wrong password'; fi
+  - |
+    fail() { echo "$*" >&2; exit 1; }
+    gdcmxml img.dcm img.xml
+    rows=$(sed -n '/keyword = "Rows">/{n;p;}' img.xml)
+    test "$rows" = '<Value number = "1" >16</Value>' || { cat img.xml >&2; fail "unexpected Rows in img.xml: $rows"; }
+    # -B writes Pixel Data to a file named after a new UID and reads it back
+    # from there; XML is turned back into Implicit VR Little Endian.
+    gdcmxml -B img.dcm bulk.xml
+    grep -Fq '<BulkData uuid = "' bulk.xml || { cat bulk.xml >&2; fail 'bulk.xml has no BulkData'; }
+    gdcmxml -B bulk.xml xml.dcm
+    gdcminfo xml.dcm > xml.info
+    for line in \
+      'MediaStorage is 1.2.840.10008.5.1.4.1.1.7 [Secondary Capture Image Storage]' \
+      'TransferSyntax is 1.2.840.10008.1.2 [Implicit VR Little Endian: Default Transfer Syntax for DICOM]'; do
+      grep -Fqx "$line" xml.info || { cat xml.info >&2; fail "gdcminfo xml.dcm lacks: $line"; }
+    done
+    gdcmraw -P -i xml.dcm -o xml.out
+    cmp xml.out pix.raw || fail 'the pixels of xml.dcm differ from pix.raw'
+examples:
+  - title: Compress a DICOM file with lossless JPEG 2000
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/gdcm --j2k image.dcm image-j2k.dcm
+  - title: Decompress a DICOM file
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/gdcm --raw image-j2k.dcm image.dcm
+  - title: Print the attributes of a DICOM file
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" --entrypoint gdcmdump ghcr.io/randomcontainers/gdcm image.dcm
+  - title: Empty the patient name and ID of a DICOM file
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" --entrypoint gdcmanon ghcr.io/randomcontainers/gdcm --dumb --empty 10,10 --empty 10,20 image.dcm anonymized.dcm
